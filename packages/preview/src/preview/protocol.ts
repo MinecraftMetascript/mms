@@ -8,14 +8,15 @@ export type { PreviewKind } from '../paths';
  * - blocks: a terrain slice from the chunk generator, with aquifers and surface rules
  * - biomes: a top-down map of a dimension's biome source
  * - iso: an isometric block diagram of a couple of chunks of terrain
+ * - volume: density in 3D, ray-marched on the GPU from tiles of samples
  */
-export type PreviewMode = 'density' | 'blocks' | 'biomes' | 'iso';
+export type PreviewMode = 'density' | 'blocks' | 'biomes' | 'iso' | 'volume';
 
 /** The modes each kind offers, the first being the default. */
 export const modesOf: Record<PreviewKind, PreviewMode[]> = {
 	noise: ['density'],
-	density_function: ['density'],
-	noise_settings: ['blocks', 'iso', 'density'],
+	density_function: ['density', 'volume'],
+	noise_settings: ['blocks', 'iso', 'density', 'volume'],
 	material_rule: ['blocks', 'iso'],
 	dimension: ['biomes', 'blocks', 'iso']
 };
@@ -81,6 +82,30 @@ export interface PreviewView {
 	 * as if everything above y were cut away.
 	 */
 	down?: boolean;
+	/**
+	 * Samples density at whole block positions, as the game does: each
+	 * pixel takes the value of the block it falls in (x, y and z floored),
+	 * so zoomed in, a block shows as one flat cell. Otherwise each pixel is
+	 * sampled at its centre, between blocks. Only density views use it.
+	 */
+	blocks?: boolean;
+	/**
+	 * A side view of density draws only the heights from bottomY up to
+	 * topY (either may be left out); the rest is left empty, unsampled, and
+	 * out of the colour range.
+	 */
+	bottomY?: number;
+	topY?: number;
+}
+
+/**
+ * Whether a side view's y falls outside the heights it draws (see
+ * PreviewView.bottomY). Per block, y is the block it falls in, as sampled,
+ * so the whole Top block is drawn.
+ */
+export function outsideY(view: PreviewView, y: number): boolean {
+	if (view.blocks) y = Math.floor(y);
+	return !view.down && ((view.bottomY !== undefined && y < view.bottomY) || (view.topY !== undefined && y > view.topY));
 }
 
 export interface PreviewOptions {
@@ -107,6 +132,7 @@ export type PreviewRequest =
 	 * worker that doesn't answer is stuck, and the viewer restarts it.
 	 */
 	| { type: 'ping' }
+	| VolumeTileRequest
 	| {
 			type: 'render';
 			seq: number;
@@ -152,8 +178,14 @@ export type PreviewResponse =
 			heights?: Float32Array<ArrayBuffer>;
 			/** For the isometric view: the image itself, drawn in the worker (pixels is then empty). */
 			bitmap?: ImageBitmap;
-			/** More of this render follows (chunks are still being built). */
+			/** More of this render follows (chunks are still being built, or this is a coarse first pass). */
 			partial?: boolean;
+			/**
+			 * For a coarse first pass of a 2D view: how many of the asked-for
+			 * pixels each of its pixels spans along a side (it was sampled at
+			 * step times the view's scale).
+			 */
+			step?: number;
 			/** Something to tell the viewer about an otherwise empty render. */
 			notice?: string;
 			/** For terrain: the sea level and world height. */
@@ -161,10 +193,74 @@ export type PreviewResponse =
 			minY?: number;
 			maxY?: number;
 	  }
+	| VolumeTile
 	| { type: 'error'; seq: number; message: string }
 	/** A render is under way (sent as it starts, before any work). */
 	| { type: 'started'; seq: number }
 	| { type: 'pong' };
+
+/** The width of a volume tile in blocks, along x and z. */
+export const VOLUME_TILE = 64;
+
+/**
+ * Asks for one tile of the volume view: density sampled on a grid over a
+ * VOLUME_TILE-square of columns and the whole height. `session` names the
+ * viewer's current function and seed, so tiles from an older one are
+ * dropped; `job` comes back with the answer. `lod` (a power of two)
+ * multiplies the function's own spacing, so a tile seen from far away
+ * costs fewer samples; spacings are whole blocks, sampled at block
+ * positions.
+ */
+/**
+ * The heights a density function's tiles are sampled at for Bottom..Top:
+ * every sy blocks from minY, in a multiple of 16 layers (so coarser
+ * levels keep the top layer), sy doubling from 4 until that's at most 256.
+ */
+export function yGrid(bottomY: number, topY: number): { sy: number; minY: number; layers: number } {
+	for (let sy = 4; ; sy *= 2) {
+		const minY = Math.floor(bottomY / sy) * sy;
+		const layers = Math.max(16, Math.ceil((topY - minY) / sy / 16) * 16);
+		if (layers <= 256 || sy >= 1 << 12) return { sy, minY, layers };
+	}
+}
+
+export interface VolumeTileRequest {
+	type: 'tile';
+	session: number;
+	job: number;
+	kind: PreviewKind;
+	id: string;
+	seed: string;
+	tx: number;
+	tz: number;
+	lod: number;
+	/** The y range to sample a density function over (noise settings use their own height). */
+	bottomY: number;
+	topY: number;
+}
+
+/**
+ * A sampled tile. sx and sy are the function's finest spacing, and ny the
+ * number of layers at it. The values were sampled lod times as far apart:
+ * at x = tx·VOLUME_TILE + i·sx·lod, y = minY + j·sy·lod, z likewise, stored
+ * at (j·n + k)·n + i with n = VOLUME_TILE / (sx·lod) + 1 (so a tile's last
+ * column is the next one's first) and j up to (ny - 1) / lod.
+ */
+export type VolumeTile =
+	| {
+			type: 'tile';
+			session: number;
+			job: number;
+			tx: number;
+			tz: number;
+			sx: number;
+			sy: number;
+			ny: number;
+			lod: number;
+			minY: number;
+			values: Float32Array<ArrayBuffer>;
+	  }
+	| { type: 'tile'; session: number; job: number; tx: number; tz: number; error: string };
 
 /**
  * Vanilla worldgen that MMS output references comes from mcmeta's summary

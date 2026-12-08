@@ -187,6 +187,118 @@ test('density previews use the picked palette over the range in view', async ({ 
 	expect(errors).toEqual([]);
 });
 
+test('a side view of density draws only the heights between Bottom and Top, framed', async ({ page }) => {
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	// Its value is y / 512, so the colour range in view says which heights were drawn.
+	await replaceText(page, 'DensityFunction grad = Gradient(axis = y, from_coordinate = 0, to_coordinate = 512, from_value = 0, to_value = 1)\n');
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.locator('.cm-line').first().click();
+	const scale = page.getByLabel('Value scale');
+	await expect(scale).toContainText(/in view/, { timeout: 20_000 });
+	const bottom = page.getByLabel('Bottom y', { exact: true });
+	const top = page.getByLabel('Top y', { exact: true });
+	await bottom.fill('100');
+	await bottom.press('Enter');
+	await top.fill('164');
+	await top.press('Enter');
+	// The camera moves to their middle and zooms so 64 blocks fill most of the view.
+	const view = async () => JSON.parse((await page.locator('canvas[data-view]').getAttribute('data-view'))!);
+	await expect.poll(async () => (await view()).y).toBe(132);
+	expect((await view()).scale).toBeLessThan(0.5);
+	// Only 100 to 164 is sampled: about 0.195 to 0.320 in view.
+	await expect(scale).toContainText(/in view 0\.19\d … 0\.32\d/, { timeout: 20_000 });
+});
+
+test('the preview shows a grid, and per-block values when asked', async ({ page }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await replaceText(page, 'DensityFunction grad = Gradient(axis = y, from_coordinate = 0, to_coordinate = 512, from_value = 0, to_value = 1)\n');
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.locator('.cm-line').first().click();
+	const scale = page.getByLabel('Value scale');
+	await expect(scale).toContainText(/in view/, { timeout: 20_000 });
+	const canvas = page.locator('canvas');
+	const box = (await canvas.boundingBox())!;
+
+	// Rulers along the edges count x across and y up, and the scale bar is a power of two blocks.
+	await expect(page.locator('[data-ruler="x"]')).toContainText('0');
+	await expect(page.locator('[data-ruler="y"]')).toContainText('100');
+	const bar = page.getByLabel('Scale bar');
+	await expect(bar).toContainText(/^\d+ blocks · \d+ chunks?\s*$/);
+	const before = Number(await bar.getAttribute('data-scale'));
+
+	// At the default zoom (2 blocks a pixel) blocks are too close for lines: the grid shows chunks.
+	const grid = page.locator('svg[data-grid]');
+	await expect(grid).toHaveCount(0);
+	await page.getByRole('button', { name: 'Grid', exact: true }).click();
+	await expect(grid).toHaveAttribute('data-grid', 'chunks regions');
+	await expect(page.getByLabel('Camera facing')).toContainText('grid: chunks');
+
+	// Zoomed in, block lines join them.
+	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+	for (let i = 0; i < 6; i++) await page.mouse.wheel(0, -400);
+	await expect(grid).toHaveAttribute('data-grid', /^blocks chunks/, { timeout: 10_000 });
+	expect(Number(await bar.getAttribute('data-scale'))).toBeLessThan(before);
+
+	// Per block, a pixel takes the value at its block's y: a multiple of 1/512.
+	const readout = () => page.locator('text=/^x -?\\d+, y -?\\d+, z -?\\d+ · /').textContent();
+	await page.mouse.move(box.x + box.width / 2 + 3, box.y + box.height / 2 + 5);
+	await expect.poll(readout).toMatch(/·/);
+	await page.getByRole('button', { name: 'Per block', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Per block', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await page.mouse.move(box.x + box.width / 2 + 3, box.y + box.height / 2 + 5);
+	await expect
+		.poll(async () => {
+			const text = (await readout())!;
+			const y = Number(/y (-?\d+)/.exec(text)![1]);
+			return Number(text.split('· ')[1]) === +(y / 512).toFixed(4);
+		}, { timeout: 10_000 })
+		.toBe(true);
+
+	// Both switches are remembered.
+	await page.reload();
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await page.locator('.cm-line').first().click();
+	await expect(page.getByRole('button', { name: 'Grid', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await expect(page.getByRole('button', { name: 'Per block', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	expect(errors).toEqual([]);
+});
+
+test('zooming and panning move the image on screen at once, before the new render lands', async ({ page }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await replaceText(page, 'DensityFunction grad = Gradient(axis = y, from_coordinate = 0, to_coordinate = 512, from_value = 0, to_value = 1)\n');
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.locator('.cm-line').first().click();
+	await expect(page.getByLabel('Value scale')).toContainText(/in view/, { timeout: 20_000 });
+	const image = page.locator('canvas').locator('..');
+	await expect.poll(() => image.evaluate((e) => e.style.transform)).toBe('');
+
+	// A wheel zooms out about the pointer: the image shrinks towards it in
+	// the same frame, with no worker message in between.
+	const moved = await page.locator('[data-preview-input]').evaluate(async (input) => {
+		const r = input.getBoundingClientRect();
+		input.dispatchEvent(new WheelEvent('wheel', { deltaY: 400, clientX: r.left + r.width / 4, clientY: r.top + r.height / 2, bubbles: true, cancelable: true }));
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+		return (input.previousElementSibling as HTMLElement).style.transform;
+	});
+	const [a, , , d, e] = /matrix\((.*)\)/.exec(moved)![1].split(',').map(Number);
+	expect(a).toBeLessThan(1);
+	expect(d).toBeCloseTo(a, 5);
+	// The point under the pointer (a quarter of the way across) stays put.
+	const width = (await page.locator('[data-preview-input]').boundingBox())!.width;
+	expect(Math.abs(e + (a * width) / 4 - width / 4)).toBeLessThan(3);
+
+	// The new render lands and replaces it.
+	await expect.poll(() => image.evaluate((e) => e.style.transform), { timeout: 20_000 }).toBe('');
+	expect(errors).toEqual([]);
+});
+
 test('dimensions, noise settings and surface rules preview as terrain', async ({ page }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));
@@ -439,6 +551,202 @@ test('an inline noise where an id is needed previews', async ({ page }) => {
 	await expect(page.locator('canvas')).toBeVisible({ timeout: 30_000 });
 	await expect(page.getByText('Rendering…')).toBeHidden({ timeout: 30_000 });
 	await expect(failed).toBeHidden();
+	expect(errors).toEqual([]);
+});
+
+test('the 3D density view samples tiles around the camera and travels', async ({ page }) => {
+	// It samples several height ranges in turn, which is slow without a GPU.
+	test.setTimeout(150_000);
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await page.getByRole('button', { name: /Examples/ }).click();
+	await page.getByRole('button', { name: /cave-siege/ }).click();
+	await page.getByRole('button', { name: 'worldgen/terrain.mms' }).click();
+	await clickLine(page, 'DensityFunction cheese');
+	await page.getByRole('tab', { name: 'Preview' }).click();
+	await expect(page.getByText('siege:cheese', { exact: true })).toBeVisible();
+	await page.getByRole('button', { name: '3D density', exact: true }).click();
+
+	const view = page.locator('[data-volume-view]');
+	const where = view.getByText(/^x -?\d+ · z -?\d+/);
+	// Coarse tiles fill the view first, then the ones close enough to show more get finer.
+	await expect(where).toContainText(/sampling|refining/);
+	await expect(where).not.toContainText(/sampling|refining/, { timeout: 45_000 });
+	await expect(view.getByText(/can't start|Preview failed/)).toBeHidden();
+	// A height ruler runs up the box's edge, topped with its y.
+	await expect(view.getByLabel('Height ruler')).toContainText(/y \d+/);
+	await expect(view.getByLabel('Height ruler')).toContainText('0');
+
+	// A slider's value is a text box, and a double-click on the slider resets it.
+	const cut = page.getByLabel('Top value', { exact: true });
+	await cut.fill('20');
+	await cut.press('Enter');
+	await expect(cut).toHaveValue('20');
+	await page.getByRole('slider', { name: 'Top', exact: true }).dblclick();
+	await expect(cut).toHaveValue('320');
+
+	// Bottom and Top set the heights a density function is sampled over, and colour spans them.
+	const bottom = page.getByLabel('Bottom value', { exact: true });
+	await bottom.fill('-128');
+	await bottom.press('Enter');
+	await cut.fill('384');
+	await cut.press('Enter');
+	await expect(view.locator('[data-colour-heights]')).toHaveText(/^-128.*384$/);
+	await expect
+		.poll(async () => {
+			const ys = ((await view.getByLabel('Height ruler').getAttribute('data-height-ruler')) ?? '').split(' ').map(Number);
+			return Math.min(...ys) <= -100 && Math.max(...ys) >= 350;
+		}, { timeout: 45_000 })
+		.toBe(true);
+	// (No need to wait for the taller range to finish refining: the ruler shows the new heights arrived.)
+	// (A range over 1024 tall is sampled more sparsely up and says so, but drawing one
+	// is too slow under CI's software GL to try here.)
+	await expect(view.locator('[data-y-spacing]')).toHaveCount(0);
+
+	// Holding D travels east, and the new ground is sampled.
+	await view.getByRole('application').focus();
+	await page.keyboard.down('Shift');
+	await page.keyboard.down('d');
+	await expect(where).toContainText(/sampling|refining/, { timeout: 10_000 });
+	await page.keyboard.up('d');
+	await page.keyboard.up('Shift');
+	await expect(where).not.toContainText(/sampling|refining/, { timeout: 45_000 });
+	expect(errors).toEqual([]);
+});
+
+test('the 3D density view picks a threshold that shows something', async ({ page }) => {
+	// It waits for tiles twice, which is slow without a GPU.
+	test.setTimeout(120_000);
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	// Never negative, so a threshold of 0 would draw nothing.
+	await replaceText(page, 'DensityFunction ridges = Abs(Noise({ base_octave = -5, amplitude_modifiers = [1] }, 1, 1)) * 2\n');
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.locator('.cm-line').first().click();
+	await page.getByRole('tab', { name: 'Preview' }).click();
+	await page.getByRole('button', { name: '3D density', exact: true }).click();
+	const view = page.locator('[data-volume-view]');
+	await expect(view.getByText(/0 crosses nothing; the threshold is now the median/)).toBeVisible({ timeout: 45_000 });
+	const value = page.getByLabel('Threshold value');
+	await expect(value).not.toHaveValue(/^0(\.0+)?$/);
+
+	// Typing 0 back says why nothing shows, and Auto brings the surface back.
+	await value.fill('0');
+	await value.press('Enter');
+	await expect(view.getByText(/Nothing in view crosses 0/)).toBeVisible();
+	await view.getByRole('button', { name: 'Auto', exact: true }).click();
+	await expect(view.getByText(/Nothing in view crosses/)).toBeHidden();
+
+	// A thin slice of heights is brought to the middle of the view, also after an orbit.
+	const canvas = view.getByRole('application');
+	const at = (await canvas.boundingBox())!;
+	await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(at.x + at.width / 2 + 40, at.y + at.height / 2 + 10, { steps: 5 });
+	await page.mouse.up();
+	const bottom = page.getByLabel('Bottom value', { exact: true });
+	await bottom.fill('0');
+	await bottom.press('Enter');
+	const top = page.getByLabel('Top value', { exact: true });
+	await top.fill('64');
+	await top.press('Enter');
+	await expect
+		.poll(async () => {
+			// Only once the ruler shows the new heights, so stale ticks can't pass.
+			const ys = ((await view.getByLabel('Height ruler').getAttribute('data-height-ruler')) ?? '').split(' ').map(Number);
+			if (!ys.includes(0) || ys.some((y) => !(y >= 0 && y <= 64))) return false;
+			const tops = await view
+				.getByLabel('Height ruler')
+				.locator('span')
+				.evaluateAll((spans) => spans.map((e) => parseFloat((e as HTMLElement).style.top)));
+			if (!tops.length) return false;
+			const mid = tops.reduce((a, b) => a + b, 0) / tops.length;
+			return Math.abs(mid / at.height - 0.5) < 0.08;
+		}, { timeout: 45_000 })
+		.toBe(true);
+});
+
+test('a preview comes back as it was left for each declaration, also after a reload', async ({ page }) => {
+	// The 3D view draws slowly without a GPU, so it's shown as little as possible.
+	test.setTimeout(120_000);
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await replaceText(
+		page,
+		'DensityFunction first = Noise({ base_octave = -5, amplitude_modifiers = [1] }, 1, 1)\nDensityFunction second = Noise({ base_octave = -4, amplitude_modifiers = [1] }, 1, 1)\n'
+	);
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.getByRole('tab', { name: 'Preview' }).click();
+	const range = page.getByLabel('Range');
+	const cameraY = page.getByLabel('Camera y');
+	const cut = page.getByLabel('Top value', { exact: true });
+	const volume = page.getByRole('button', { name: '3D density', exact: true });
+	const setY = async (y: string) => {
+		await cameraY.fill(y);
+		await cameraY.press('Enter');
+	};
+
+	// Each gets its own range and camera height.
+	await clickLine(page, 'DensityFunction second');
+	await setY('50');
+	await clickLine(page, 'DensityFunction first');
+	await range.selectOption('unit');
+	await setY('100');
+	await clickLine(page, 'DensityFunction second');
+	await expect(range).toHaveValue('auto');
+	await expect(cameraY).toHaveValue('50');
+	await clickLine(page, 'DensityFunction first');
+	await expect(range).toHaveValue('unit');
+	await expect(cameraY).toHaveValue('100');
+
+	// The first goes to the 3D view with a cut; the second stays on Density.
+	await volume.click();
+	await cut.fill('20');
+	await cut.press('Enter');
+	await clickLine(page, 'DensityFunction second');
+	await expect(volume).toHaveAttribute('aria-pressed', 'false');
+	await expect(cameraY).toHaveValue('50');
+	await clickLine(page, 'DensityFunction first');
+	await expect(volume).toHaveAttribute('aria-pressed', 'true');
+	await expect(cut).toHaveValue('20');
+
+	// And after a reload.
+	await clickLine(page, 'DensityFunction second');
+	await page.waitForTimeout(600); // settings are saved at most every 400 ms
+	await page.reload();
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await page.getByRole('tab', { name: 'Preview' }).click();
+	await clickLine(page, 'DensityFunction second');
+	await expect(cameraY).toHaveValue('50');
+	await clickLine(page, 'DensityFunction first');
+	await expect(volume).toHaveAttribute('aria-pressed', 'true');
+	await expect(cut).toHaveValue('20');
+	expect(errors).toEqual([]);
+});
+
+test('a jigsaw structure keeps its tab and simulation seed after a reload', async ({ page }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	page.on('dialog', (d) => d.accept());
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await page.getByRole('button', { name: /Examples/ }).click();
+	await page.getByRole('button', { name: /jigsaw/ }).click();
+	await expect(status(page)).toHaveText(/No problems/);
+	await page.locator('.cm-line', { hasText: 'JigsawStructure dungeon {' }).click();
+	await page.getByRole('tab', { name: 'Simulation' }).click();
+	const seed = page.getByLabel('Jigsaw simulation').getByLabel('Layout seed');
+	await seed.fill('42');
+	await page.waitForTimeout(600); // settings are saved at most every 400 ms
+	await page.reload();
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await page.locator('.cm-line', { hasText: 'JigsawStructure dungeon {' }).click();
+	await expect(page.getByRole('tab', { name: 'Simulation' })).toHaveAttribute('aria-selected', 'true');
+	await expect(seed).toHaveValue('42');
 	expect(errors).toEqual([]);
 });
 
@@ -1015,7 +1323,8 @@ test.describe('on a phone', () => {
 		const worldAt = async () => {
 			const v = await view();
 			return canvas.evaluate((c: HTMLCanvasElement, [x, y, v]) => {
-				const r = c.getBoundingClientRect();
+				// The preview's box: the image itself moves with the camera until its render lands.
+				const r = c.parentElement!.parentElement!.getBoundingClientRect();
 				const dx = ((x - r.left) / r.width) * c.width - c.width / 2;
 				const dy = ((y - r.top) / r.height) * c.height - c.height / 2;
 				return [v.x + (dx / v.scale + (2 * dy) / v.scale) / 2, v.y + ((2 * dy) / v.scale - dx / v.scale) / 2];
@@ -1643,4 +1952,142 @@ test('an empty Spline() starts a spline from the first double-click', async ({ p
 	await page.mouse.dblclick(sb.x + sb.width * 0.6, sb.y + sb.height / 2);
 	await expect(page.locator('.cm-line', { hasText: /Spline\(\{ coordinate = 0, points = \[SplinePoint\([-\d.]+, 0, [-\d.]+\)\] \}\)/ })).toBeVisible({ timeout: 10_000 });
 	await expect(view.getByTestId('spline-point')).toHaveCount(1, { timeout: 10_000 });
+});
+
+test('a pinned spline editor stays up and writes back while the cursor is elsewhere, and the preview splits in two', async ({ page }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await replaceText(
+		page,
+		'DensityFunction offset = Spline({\n  coordinate = overworld/continents\n  points = [\n    SplinePoint(-1, 0, 0),\n    SplinePoint(0, 0.5, 0),\n    SplinePoint(1, 0, 1),\n  ]\n})\n\nDensityFunction flat = 1\n'
+	);
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 15_000 });
+	await clickLine(page, 'SplinePoint(1, 0, 1)');
+	const view = page.getByTestId('spline-view');
+	await expect(view).toBeVisible({ timeout: 15_000 });
+
+	// Pinning keeps the spline editor, not the declaration's preview.
+	const pin = page.getByRole('button', { name: /^Pin/ });
+	await pin.click();
+	await expect(pin).toHaveAttribute('aria-pressed', 'true');
+	await clickLine(page, 'DensityFunction flat');
+	await page.waitForTimeout(500);
+	await expect(view).toBeVisible();
+	await expect(view.getByTestId('spline-point')).toHaveCount(3);
+
+	// Text typed above the spline moves it; edits still land on its numbers.
+	await clickLine(page, 'DensityFunction offset');
+	await page.keyboard.press('Home');
+	await page.keyboard.insertText('// moved\n');
+	await clickLine(page, 'DensityFunction flat');
+	await view.getByTestId('spline-point').nth(2).click();
+	await view.getByTestId('spline-selected').locator('input').nth(2).fill('0.25');
+	await view.getByTestId('spline-selected').locator('input').nth(2).press('Enter');
+	await expect(page.locator('.cm-line', { hasText: 'SplinePoint(1, 0.25, 1)' })).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('.cm-line', { hasText: '// moved' })).toBeVisible();
+
+	// Split: the new pane follows the cursor below the pinned one.
+	await page.getByRole('button', { name: 'Split the preview' }).click();
+	const panes = page.getByTestId('preview-pane');
+	await expect(panes).toHaveCount(2);
+	await expect(page.getByTestId('spline-view')).toHaveCount(1);
+	await clickLine(page, 'SplinePoint(-1, 0, 0)');
+	await expect(page.getByTestId('spline-view')).toHaveCount(2, { timeout: 15_000 });
+	const divider = page.getByRole('separator', { name: 'Resize the previews' });
+	await expect(divider).toHaveAttribute('aria-orientation', 'horizontal');
+	await page.getByRole('button', { name: 'Put the previews side by side' }).click();
+	await expect(divider).toHaveAttribute('aria-orientation', 'vertical');
+	await panes.nth(1).getByRole('button', { name: 'Close this preview' }).click();
+	await expect(panes).toHaveCount(1);
+	expect(errors).toEqual([]);
+});
+
+test('a pinned spline from another file takes edits while that file is not open', async ({ page }) => {
+	const errors: string[] = [];
+	page.on('pageerror', (e) => errors.push(e.message));
+	page.on('dialog', (d) => d.accept('other.mms'));
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await replaceText(page, 'DensityFunction offset = Spline({\n  coordinate = overworld/continents\n  points = [SplinePoint(-1, 0, 0), SplinePoint(1, 0, 1)]\n})\n');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 15_000 });
+	await clickLine(page, 'SplinePoint(1, 0, 1)');
+	const view = page.getByTestId('spline-view');
+	await expect(view).toBeVisible({ timeout: 15_000 });
+	await page.getByRole('button', { name: /^Pin/ }).click();
+
+	await page.getByRole('button', { name: '+ New file' }).click();
+	await expect(page.getByRole('button', { name: 'other.mms', exact: true })).toBeVisible();
+	await page.getByRole('button', { name: 'other.mms', exact: true }).click();
+	await expect(page.locator('.cm-line', { hasText: 'SplinePoint' })).toHaveCount(0);
+	await expect(view).toBeVisible();
+	await view.getByTestId('spline-point').nth(1).click();
+	await view.getByTestId('spline-selected').locator('input').nth(2).fill('0.75');
+	await view.getByTestId('spline-selected').locator('input').nth(2).press('Enter');
+	await expect(view.getByTestId('spline-selected').locator('input').nth(2)).toHaveValue('0.75', { timeout: 10_000 });
+
+	await page.getByRole('button', { name: 'main.mms', exact: true }).click();
+	await expect(page.locator('.cm-line', { hasText: 'SplinePoint(1, 0.75, 1)' })).toBeVisible({ timeout: 10_000 });
+	expect(errors).toEqual([]);
+});
+
+test('the sidebar hides, and the sidebar and the editor resize by dragging, after a reload too', async ({ page }) => {
+	await page.goto('./');
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	const sidebar = page.getByTestId('sidebar');
+	const editor = page.locator('section', { has: page.locator('.cm-editor') });
+	const width = async (l: typeof sidebar) => (await l.boundingBox())!.width;
+	await expect(sidebar).toBeVisible();
+
+	// Dragging the sidebar's edge widens it.
+	const sideHandle = page.getByRole('separator', { name: 'Resize the sidebar' });
+	let box = (await sideHandle.boundingBox())!;
+	await page.mouse.move(box.x + 2, box.y + 200);
+	await page.mouse.down();
+	await page.mouse.move(box.x + 102, box.y + 200, { steps: 5 });
+	await page.mouse.up();
+	expect(Math.round(await width(sidebar))).toBe(308);
+
+	// Dragging the editor's edge gives it more room than the preview.
+	const preview = page.locator('section', { has: page.getByRole('tablist') });
+	const split = page.getByRole('separator', { name: 'Resize the editor and the preview' });
+	box = (await split.boundingBox())!;
+	await page.mouse.move(box.x + 2, box.y + 200);
+	await page.mouse.down();
+	await page.mouse.move(box.x + 202, box.y + 200, { steps: 5 });
+	await page.mouse.up();
+	const ed = await width(editor);
+	const pv = await width(preview);
+	expect(ed).toBeGreaterThan(pv + 300);
+
+	// The button and Ctrl/Cmd+B hide and show the sidebar; hidden, the editor takes its room.
+	await page.getByRole('button', { name: 'Hide the sidebar' }).click();
+	await expect(sidebar).toBeHidden();
+	expect(await width(editor)).toBeGreaterThan(ed + 100);
+	await page.locator('.cm-content').click();
+	await page.keyboard.press('ControlOrMeta+b');
+	await expect(sidebar).toBeVisible();
+	await page.keyboard.press('ControlOrMeta+b');
+	await expect(sidebar).toBeHidden();
+
+	// All of it is remembered.
+	await page.waitForTimeout(400);
+	await page.reload();
+	await expect(status(page)).toHaveText(/No problems/, { timeout: 30_000 });
+	await expect(sidebar).toBeHidden();
+	await page.getByRole('button', { name: 'Show the sidebar' }).click();
+	await expect(sidebar).toBeVisible();
+	expect(Math.round(await width(sidebar))).toBe(308);
+	expect(Math.abs((await width(editor)) - ed)).toBeLessThan(2);
+
+	// Double-clicking a handle resets it; dragging the sidebar to the edge hides it.
+	await split.dblclick();
+	expect(Math.abs((await width(editor)) - (await width(preview)))).toBeLessThan(2);
+	box = (await sideHandle.boundingBox())!;
+	await page.mouse.move(box.x + 2, box.y + 200);
+	await page.mouse.down();
+	await page.mouse.move(20, box.y + 200, { steps: 5 });
+	await page.mouse.up();
+	await expect(sidebar).toBeHidden();
 });

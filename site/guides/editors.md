@@ -9,6 +9,8 @@ MMS has two editors: the [web editor](https://minecraftmetascript.github.io/mms/
 
 A project moves between them as a zip: **Export project zip** and **Import zip…** in the web editor's project menu.
 
+In the web editor, the button left of the file name, or Ctrl/⌘+B, hides the sidebar. Drag the lines between the sidebar, the text and the preview to resize them, and double-click one to reset it. The layout is kept in your browser.
+
 ## While you type
 
 These work the same in both editors.
@@ -47,6 +49,8 @@ A `MultiNoise` biome source picks, at each spot, the entry whose `parameters` ar
 Distances are the game's: the square root of the sum of squares of how far each value is outside its range, with the entry's `offset` added as one more term.
 
 Previews redraw as you type. The pin button in the web editor keeps the Preview tab on one declaration while you edit another, which is how you watch terrain change while editing the noise behind it.
+
+Each declaration's preview remembers how you left it: the mode, camera and zoom, the 3D view's look, cuts and threshold, a jigsaw simulation's seed and slice, and a spline's coordinate sliders. Go back to a declaration and it shows the same view. The web editor keeps this in your browser for each project, and VS Code keeps it with the preview panel. **Reset view** puts the camera back.
 
 ## Seeing the output
 

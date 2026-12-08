@@ -24,8 +24,20 @@ import {
 import { biomeColor, blockColor, CAVE, SKY, VOID, type Rgb } from './colors';
 import { entryStride, fitness, type ClimateEntries } from './climate';
 import { cycleMessage, densityCycle } from './cycle';
-import { speedUp } from './fastDensity';
-import { screenAxes, vanillaSummary, type PreviewFile, type PreviewRequest, type PreviewResponse, type PreviewView } from './protocol';
+import { fasten, speedUp } from './fastDensity';
+import {
+	outsideY,
+	screenAxes,
+	vanillaSummary,
+	VOLUME_TILE,
+	type PreviewFile,
+	type PreviewRequest,
+	type PreviewResponse,
+	type PreviewView,
+	type VolumeTile,
+	type VolumeTileRequest,
+	yGrid
+} from './protocol';
 
 // Renders previews with Deepslate. User files are registered under their
 // ids; minecraft: ids the pack references but does not define come from
@@ -89,7 +101,14 @@ function register(kind: Folder, id: string, json: unknown) {
 	r.register(Identifier.parse(id), () => r.parse(json));
 }
 
+/** The files and bundles the registries were last filled from. */
+let registered = '';
 function registerAll() {
+	// Refilling is costly (every vanilla bundle is parsed again), and a pan
+	// asks for it on every render and strip: skip it when nothing changed.
+	const key = `${version}|${[...bundles.keys()].join(',')}`;
+	if (key === registered) return;
+	registered = key;
 	biomeTags.clear();
 	for (const r of Object.values(registries)) {
 		// Builtin entries (the surface noises) survive; everything else
@@ -631,10 +650,12 @@ const MAX_IMAGE = 4096 * 4096;
 
 type HelperMessage =
 	| { type: 'setup'; files: PreviewFile[] }
-	| { type: 'chunk'; job: number; req: RenderRequest; cx: number; cz: number };
+	| { type: 'chunk'; job: number; req: RenderRequest; cx: number; cz: number }
+	| VolumeTileRequest;
 type HelperReply =
 	| { type: 'chunk'; job: number; data: Uint16Array<ArrayBuffer>; ids: string[] }
-	| { type: 'chunk'; job: number; error: string };
+	| { type: 'chunk'; job: number; error: string }
+	| VolumeTile;
 
 interface Job {
 	id: number;
@@ -647,7 +668,8 @@ interface Job {
 	resolve: (c: IsoChunk) => void;
 	reject: (e: unknown) => void;
 }
-const helpers: { port: MessagePort; job: Job | null }[] = [];
+/** Each helper's chunk job, and how many volume tiles it has been handed and not answered. */
+const helpers: { port: MessagePort; job: Job | null; tiles: number }[] = [];
 let lastSetup: HelperMessage | null = null;
 let queue: Job[] = [];
 /** Queued and running jobs, by chunk. */
@@ -656,15 +678,22 @@ let nextJob = 0;
 
 function addHelpers(ports: MessagePort[]) {
 	for (const port of ports) {
-		const helper: (typeof helpers)[number] = { port, job: null };
+		const helper: (typeof helpers)[number] = { port, job: null, tiles: 0 };
 		port.onmessage = (e: MessageEvent<HelperReply>) => finish(helper, e.data);
 		if (lastSetup) port.postMessage(lastSetup);
 		helpers.push(helper);
 	}
 	dispatch();
+	sendTiles();
 }
 
 function finish(helper: (typeof helpers)[number], reply: HelperReply) {
+	if (reply.type === 'tile') {
+		helper.tiles--;
+		postTile(reply);
+		sendTiles();
+		return;
+	}
 	const job = helper.job;
 	helper.job = null;
 	if (job && job.id === reply.job) {
@@ -679,7 +708,7 @@ function finish(helper: (typeof helpers)[number], reply: HelperReply) {
 	dispatch();
 }
 
-function settle(job: Job, reply: HelperReply) {
+function settle(job: Job, reply: Exclude<HelperReply, VolumeTile>) {
 	if ('error' in reply) {
 		job.reject(new Error(reply.error));
 	} else if (job.key !== isoKey) {
@@ -781,6 +810,11 @@ async function serve(port: MessagePort, msg: HelperMessage) {
 		setup(msg.files);
 		return;
 	}
+	if (msg.type === 'tile') {
+		const tile = await sampleTile(msg);
+		port.postMessage(tile, 'values' in tile ? [tile.values.buffer] : []);
+		return;
+	}
 	try {
 		const { terrain } = await terrainOf(msg.req);
 		const data = await buildIsoChunk(terrain, msg.cx, msg.cz);
@@ -801,6 +835,126 @@ function errorText(err: unknown): string {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---- Volume tiles -----------------------------------------------------
+//
+// The volume view ray-marches density on the GPU from tiles of samples.
+// Noise settings are sampled at their cell corners only: the game builds
+// final density from interpolated nodes, which blend those corners
+// trilinearly, and so does the GPU's texture filtering. With the
+// interpolated nodes taken out, a corner costs the whole router (about
+// 40 µs), but there are 128 blocks to a corner. A plain density function
+// needn't be interpolated, so it is sampled more finely.
+
+interface Volume {
+	key: string;
+	fn: DensityFunction;
+	sx: number;
+	sy: number;
+	minY: number;
+	ny: number;
+}
+let volume: Volume | null = null;
+
+async function volumeOf(req: VolumeTileRequest): Promise<Volume> {
+	const key = [version, req.seed, req.kind, req.id, ...(req.kind === 'noise_settings' ? [] : [req.bottomY, req.topY])].join('|');
+	if (volume?.key === key) return volume;
+	const seed = seedOf(req.seed);
+	// The cell size comes from the interpolated nodes taken out (4 × 8 in vanilla).
+	let cell: [number, number] | null = null;
+	const unblend: DensityFunction.Visitor = {
+		apply: (f) => {
+			if (!(f instanceof DensityFunction.Interpolated)) return f;
+			cell ??= [f.cellSizeXz, f.cellSizeY];
+			return f.input;
+		}
+	};
+	volume = await withVanilla((): Volume => {
+		if (req.kind === 'noise_settings') {
+			const settings = WorldgenRegistries.NOISE_SETTINGS.getOrThrow(Identifier.parse(req.id));
+			const rs = new RandomState(settings, seed);
+			const fn = fasten(rs.router.finalDensity.mapAll(unblend));
+			fn.compute(DensityFunction.context(0, 0, 0)); // fetch missing entries now
+			const [sx, sy] = (cell as [number, number] | null) ?? [4, 8];
+			if (VOLUME_TILE % sx !== 0) throw new Error(`the 3D view needs a cell width that divides ${VOLUME_TILE} blocks (1, 2 or 4 for size_horizontal), not ${sx}`);
+			return { key, fn, sx, sy, minY: settings.noise.minY, ny: Math.floor(settings.noise.height / sy) + 1 };
+		}
+		const rs = new RandomState(NoiseGeneratorSettings.create({}), seed);
+		const df = new DensityFunction.HolderHolder(Holder.reference(WorldgenRegistries.DENSITY_FUNCTION, Identifier.parse(req.id)));
+		const fn = fasten(df.mapAll(rs.createVisitor(false)));
+		fn.compute(DensityFunction.context(0, 0, 0));
+		// The asked-for heights, two blocks across and four up; a tall range
+		// is sampled more sparsely up, so a tile stays at most 256 layers.
+		const { sy, minY, layers } = yGrid(req.bottomY, req.topY);
+		return { key, fn, sx: 2, sy, minY, ny: layers + 1 };
+	});
+	return volume;
+}
+
+async function sampleTile(req: VolumeTileRequest): Promise<VolumeTile> {
+	const { session, job, tx, tz } = req;
+	try {
+		const { fn, sx, sy, minY, ny } = await volumeOf(req);
+		// A coarser grid, still whole blocks and still dividing the tile.
+		let lod = 1;
+		// Each level keeps the top layer too, so nothing above the last one is lost.
+		while (lod < req.lod && VOLUME_TILE % (sx * lod * 2) === 0 && (ny - 1) % (lod * 2) === 0) lod *= 2;
+		const step = sx * lod;
+		const n = VOLUME_TILE / step + 1;
+		const layers = Math.floor((ny - 1) / lod) + 1;
+		const values = new Float32Array(n * n * layers);
+		const x0 = tx * VOLUME_TILE;
+		const z0 = tz * VOLUME_TILE;
+		// Column by column, so per-column caches hit.
+		for (let k = 0; k < n; k++) {
+			for (let i = 0; i < n; i++) {
+				for (let j = 0; j < layers; j++) {
+					values[(j * n + k) * n + i] = fn.compute(DensityFunction.context(x0 + i * step, minY + j * sy * lod, z0 + k * step));
+				}
+			}
+		}
+		return { type: 'tile', session, job, tx, tz, sx, sy, ny, lod, minY, values };
+	} catch (err) {
+		return { type: 'tile', session, job, tx, tz, error: errorText(err) };
+	}
+}
+
+function postTile(tile: VolumeTile) {
+	(self as unknown as Worker).postMessage(tile, 'values' in tile ? [tile.values.buffer] : []);
+}
+
+/**
+ * Tiles waiting for a helper. Each helper holds one tile at a time, so when
+ * the view starts a new session (its Y range changed, say) the old
+ * session's waiting tiles are dropped here instead of keeping every core
+ * busy with samples nobody will draw.
+ */
+let tileQueue: VolumeTileRequest[] = [];
+let tileSession = -Infinity;
+
+/** Hands a tile to an idle helper, or samples it here when there are none. */
+async function askTile(req: VolumeTileRequest) {
+	if (req.session < tileSession) return;
+	if (req.session > tileSession) {
+		tileSession = req.session;
+		tileQueue = [];
+	}
+	if (helpers.length === 0) {
+		postTile(await sampleTile(req));
+		return;
+	}
+	tileQueue.push(req);
+	sendTiles();
+}
+
+function sendTiles() {
+	for (const h of helpers) {
+		if (!tileQueue.length) return;
+		if (h.tiles > 0) continue;
+		h.tiles++;
+		h.port.postMessage(tileQueue.shift()! satisfies HelperMessage);
+	}
+}
 
 /**
  * Draws the terrain as an isometric block diagram filling the canvas. In
@@ -1406,6 +1560,51 @@ async function terrainOf(req: RenderRequest): Promise<{ terrain: Terrain; key: s
 	return { terrain, key };
 }
 
+/**
+ * Samples a density view's pixels. At pixel centres by default; with
+ * blocks, at the block each pixel falls in, as the game samples. Zoomed in,
+ * a block covers several pixels and is computed once: a pixel in the same
+ * block as the one to its left or above takes its value (the screen's axes
+ * run along the world's, so a block is a rectangle of pixels).
+ */
+function sampler(width: number, values: Float32Array, blocks: boolean, scale: number) {
+	let lastRow = -1;
+	let row: string[] = [];
+	let above: string[] = [];
+	// At a block or more a pixel, neighbouring pixels never share a block.
+	const reuse = scale < 1;
+	return (px: number, py: number, x: number, y: number, z: number, compute: (x: number, y: number, z: number) => number): number => {
+		if (!blocks) return compute(x, y, z);
+		const bx = Math.floor(x), by = Math.floor(y), bz = Math.floor(z);
+		if (!reuse) return compute(bx, by, bz);
+		if (py !== lastRow) {
+			above = lastRow === py - 1 ? row : [];
+			row = new Array(width);
+			lastRow = py;
+		}
+		const key = `${bx} ${by} ${bz}`;
+		row[px] = key;
+		const i = py * width + px;
+		if (px > 0 && row[px - 1] === key) return values[i - 1];
+		if (above[px] === key) return values[i - width];
+		return compute(bx, by, bz);
+	};
+}
+
+/**
+ * The last noise, density function or random state built for a 2D view,
+ * so panning and zooming sample the same one instead of building it again
+ * for every frame.
+ */
+let built: { key: string; value: unknown } | null = null;
+async function buildOnce<T>(req: RenderRequest, build: () => T): Promise<T> {
+	const key = [version, req.seed, req.kind, req.mode, req.id].join('|');
+	if (built?.key === key) return built.value as T;
+	const value = await withVanilla(build);
+	built = { key, value };
+	return value;
+}
+
 async function render(req: RenderRequest): Promise<Rendered> {
 	const { width, height, view } = req;
 	const seed = seedOf(req.seed);
@@ -1420,7 +1619,7 @@ async function render(req: RenderRequest): Promise<Rendered> {
 		if (v > max) max = v;
 	};
 	if (req.kind === 'dimension' && req.mode === 'biomes') {
-		const { dim, rs } = await withVanilla(() => {
+		const { dim, rs } = await buildOnce(req, () => {
 			const dim = readDimension(req.id);
 			const rs = new RandomState(dim.settings, seed);
 			// Touch the climate router, so missing entries are fetched now.
@@ -1448,15 +1647,16 @@ async function render(req: RenderRequest): Promise<Rendered> {
 
 	if (req.kind === 'noise') {
 		// Top-down, at the camera's y.
-		const noise = await withVanilla(() => {
+		const noise = await buildOnce(req, () => {
 			const rs = new RandomState(NoiseGeneratorSettings.create({}), seed);
 			return rs.getOrCreateNoise(id);
 		});
 		const pace = pacer(req);
+		const at = sampler(width, values, !!view.blocks, view.scale);
 		for (let py = 0; py < height; py++) {
 			for (let px = 0; px < width; px++) {
 				await pace();
-				const v = noise.get3D(plane.x(px, py), view.y, plane.z(px, py));
+				const v = at(px, py, plane.x(px, py), view.y, plane.z(px, py), (x, y, z) => noise.get3D(x, y, z));
 				values[py * width + px] = v;
 				track(v);
 			}
@@ -1467,19 +1667,25 @@ async function render(req: RenderRequest): Promise<Rendered> {
 
 	if (req.kind === 'density_function') {
 		// Side view: the slice through the camera, y up (or top-down, at the camera's y).
-		const fn = await withVanilla(() => {
+		const fn = await buildOnce(req, () => {
 			const rs = new RandomState(NoiseGeneratorSettings.create({}), seed);
 			// A reference holder, so the visitor binds noises and caches by id.
 			const df = new DensityFunction.HolderHolder(Holder.reference(WorldgenRegistries.DENSITY_FUNCTION, id));
 			return df.mapAll(rs.createVisitor(false));
 		});
 		const pace = pacer(req);
+		const at = sampler(width, values, !!view.blocks, view.scale);
+		const compute = (x: number, y: number, z: number) => fn.compute(DensityFunction.context(x, y, z));
 		for (let py = 0; py < height; py++) {
 			const y = view.down ? view.y : plane.y(py);
+			if (outsideY(view, y)) {
+				values.fill(NaN, py * width, (py + 1) * width);
+				continue;
+			}
 			for (let px = 0; px < width; px++) {
 				await pace();
 				const [x, z] = view.down ? [plane.x(px, py), plane.z(px, py)] : plane.at(plane.along(px));
-				const v = fn.compute(DensityFunction.context(x, y, z));
+				const v = at(px, py, x, y, z, compute);
 				values[py * width + px] = v;
 				track(v);
 			}
@@ -1488,7 +1694,7 @@ async function render(req: RenderRequest): Promise<Rendered> {
 	}
 
 	// Noise settings, density mode: the terrain's final density.
-	const { settings, router } = await withVanilla(() => {
+	const { settings, router } = await buildOnce(req, () => {
 		const settings = WorldgenRegistries.NOISE_SETTINGS.getOrThrow(id);
 		const rs = speedUp(new RandomState(settings, seed));
 		return { settings, router: rs.router as NoiseRouter };
@@ -1499,15 +1705,17 @@ async function render(req: RenderRequest): Promise<Rendered> {
 	// A side view, or top-down at the camera's y.
 	const yAt = (py: number) => (view.down ? view.y : plane.y(py));
 	const pace = pacer(req);
+	const at = sampler(width, values, !!view.blocks, view.scale);
+	const compute = (x: number, y: number, z: number) => router.finalDensity.compute(DensityFunction.context(x, y, z));
 	for (let py = 0; py < height; py++) {
 		const y = yAt(py);
 		for (let px = 0; px < width; px++) {
 			const i = py * width + px;
 			let v = NaN;
-			if (y >= minY && y < maxY) {
+			if (y >= minY && y < maxY && !outsideY(view, y)) {
 				await pace();
 				const [x, z] = view.down ? [plane.x(px, py), plane.z(px, py)] : plane.at(plane.along(px));
-				v = router.finalDensity.compute(DensityFunction.context(x, y, z));
+				v = at(px, py, x, y, z, compute);
 				track(v);
 			}
 			values[i] = v;
@@ -1537,6 +1745,45 @@ async function render(req: RenderRequest): Promise<Rendered> {
 		}
 	}
 	return { type: 'rendered', seq: req.seq, width, height, pixels, values, min, max, seaLevel: sea, minY, maxY };
+}
+
+/** How much coarser a slow 2D view's first pass is, along each side. */
+const coarseStep = 4;
+/** Shows a coarse pass when the full one will take longer than this, in ms. */
+const coarseWorth = 200;
+/** Adds a half-resolution pass between them when the full one will take longer than this. */
+const halfWorth = 1500;
+
+/**
+ * Renders a sampled 2D view (noise, density, biome map) coarsely first
+ * when it is slow, so a zoom or pan shows the new view soon and sharpens
+ * as finer passes finish. Terrain views have their own caches and
+ * partial frames.
+ */
+async function progressive(req: RenderRequest): Promise<Rendered> {
+	const sampled =
+		req.kind === 'noise' || req.kind === 'density_function' || (req.kind === 'noise_settings' && req.mode === 'density') || (req.kind === 'dimension' && req.mode === 'biomes');
+	if (!sampled || req.width < coarseStep * 8 || req.height < coarseStep * 8) return render(req);
+	const pass = (step: number): Promise<Rendered> =>
+		render({
+			...req,
+			width: Math.ceil(req.width / step),
+			height: Math.ceil(req.height / step),
+			view: { ...req.view, scale: req.view.scale * step }
+		});
+	const started = performance.now();
+	const first = await pass(coarseStep);
+	current(req);
+	// The full pass samples coarseStep² as many pixels.
+	const full = (performance.now() - started) * coarseStep * coarseStep;
+	if (full < coarseWorth) return render(req);
+	post({ ...first, partial: true, step: coarseStep });
+	if (full > halfWorth) {
+		const half = await pass(2);
+		current(req);
+		post({ ...half, partial: true, step: 2 });
+	}
+	return render(req);
 }
 
 function post(res: Rendered) {
@@ -1581,12 +1828,21 @@ self.onmessage = async (e: MessageEvent<PreviewRequest>) => {
 		port.onmessage = (m: MessageEvent<HelperMessage>) => serve(port, m.data);
 		return;
 	}
+	if (req.type === 'tile') {
+		void askTile(req);
+		return;
+	}
 	latest = req.seq;
+	// A drag or a wheel sends a render a frame. Let the ones already queued
+	// arrive first, so only the newest starts instead of each one building
+	// its sampler before finding it is stale.
+	await breathe();
+	if (req.seq !== latest) return;
 	// Said before any work, so a viewer that finds this worker stuck knows
 	// which render it got to: newer ones never started.
 	(self as unknown as Worker).postMessage({ type: 'started', seq: req.seq } satisfies PreviewResponse);
 	try {
-		const res = await render(req);
+		const res = await progressive(req);
 		if (res.seq !== latest) return; // superseded while fetching
 		post(res);
 	} catch (err) {
