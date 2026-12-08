@@ -1,6 +1,7 @@
 {
 	"name": "@mms/preview",
 	"private": true,
+	"license": "MIT",
 	"version": "0.0.1",
 	"description": "The worldgen previews and inspectors shared by the MMS web editor and the VS Code extension.",
 	"type": "module",

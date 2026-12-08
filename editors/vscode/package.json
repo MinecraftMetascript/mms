@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "publisher": "minecraftmetascript",
   "icon": "icons/mms.png",
-  "license": "SEE LICENSE IN README.md",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/MinecraftMetascript/mms.git"

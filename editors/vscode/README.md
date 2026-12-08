@@ -54,4 +54,4 @@ Previews are rendered with [Deepslate](https://github.com/misode/deepslate) by [
 
 ## License
 
-Same as the MMS repository.
+MIT, like the [MMS repository](https://github.com/MinecraftMetascript/mms/blob/main/LICENSE). The Minecraft game data the language server embeds belongs to Mojang AB and Microsoft and is not covered by it. Minecraft is a trademark of Mojang AB; MMS is not affiliated with Mojang or Microsoft.
