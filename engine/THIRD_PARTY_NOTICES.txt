@@ -5,6 +5,22 @@ Deepslate by Misode and the npm packages listed at the end.
 
 ------------------------------------------------------------------------
 
+Minecraft game data, by Mojang AB, through mcmeta by Misode
+https://github.com/misode/mcmeta
+
+The engine embeds data taken from Minecraft: Java Edition 26.3, from
+mcmeta's copies of the game's generated data: the whole vanilla data pack
+(spec/data/26.3.vanilla.json.gz), and the registries, block states,
+command tree, block and item models, atlases and sound events in
+spec/data/26.3.json.gz. It is embedded so MMS works offline. This data
+belongs to Mojang AB and Microsoft and is not covered by the MIT License
+MMS's own code is under.
+
+Minecraft is a trademark of Mojang AB. MMS is not an official Minecraft
+product and is not approved by or associated with Mojang or Microsoft.
+
+------------------------------------------------------------------------
+
 vanilla-mcdoc (MIT), by SpyglassMC
 https://github.com/SpyglassMC/vanilla-mcdoc
 
